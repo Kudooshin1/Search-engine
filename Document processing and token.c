@@ -76,7 +76,7 @@ while((characters = fgetc(file)) != EOF) {
 }
 
 int main() {
-const char *folder_path = "doc_prototype";
+const char *folder_path = "Document";
 char search_path[MAX_PATH];
 
 snprintf(search_path, sizeof(search_path), "%s\\*", folder_path);
