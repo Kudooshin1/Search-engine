@@ -1,0 +1,462 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdbool.h>
+#include <windows.h>
+
+#define MAX_WORD_LEN 100
+#define MAX_TOKENS 5000
+#define MAX_QUERY_TOKENS 20
+#define MAX_DOCS 2000
+
+// ============================================================================
+// DATA STRUCTURES
+// ============================================================================
+typedef struct PostingNode {
+    int doc_id;
+    int term_freq;
+    struct PostingNode *next;
+} PostingNode;
+
+typedef struct TermNode {
+    char term[MAX_WORD_LEN];
+    PostingNode *postings;
+    struct TermNode *next;
+} TermNode;
+
+typedef struct {
+    int doc_id;
+    float score;
+} SearchResult;
+
+// ============================================================================
+// HELPERS (Stopwords & Timer)
+// ============================================================================
+const char *STOPWORDS[] = {"the", "is", "at", "and", "a", "of", "in", "to"};
+
+bool is_stopword(const char *token) {
+    for (int i = 0; i < 8; i++) {
+        if (strcmp(token, STOPWORDS[i]) == 0) return true;
+    }
+    return false;
+}
+
+double get_time_ms(void) {
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)(counter.QuadPart * 1000.0) / (double)freq.QuadPart;
+}
+
+// ============================================================================
+// MEMBER 1: DOCUMENT LOADING & TOKENIZATION
+// ============================================================================
+int extract_doc_id(const char *filename) {
+    int id = 0;
+    if (sscanf(filename, "doc_%d.txt", &id) == 1 && id > 0) return id;
+    return -1;
+}
+
+int process_document(const char *file_path, char output_tokens[MAX_TOKENS][MAX_WORD_LEN]) {
+    FILE *file = fopen(file_path, "r");
+    if (!file) return 0;
+
+    // Skip email headers until first blank line
+    char line[1024];
+    if (fgets(line, sizeof(line), file) && strchr(line, ':')) {
+        while (fgets(line, sizeof(line), file)) {
+            if (line[0] == '\n' || (line[0] == '\r' && line[1] == '\n')) break;
+        }
+    } else {
+        rewind(file);
+    }
+
+    char word[MAX_WORD_LEN];
+    int len = 0, count = 0, ch;
+
+    while ((ch = fgetc(file)) != EOF) {
+        if (isalnum((unsigned char)ch)) {
+            if (len < MAX_WORD_LEN - 1) word[len++] = (char)tolower((unsigned char)ch);
+        } else if (len > 0) {
+            word[len] = '\0';
+            if (!is_stopword(word) && len >= 3 && count < MAX_TOKENS) {
+                strcpy(output_tokens[count++], word);
+            }
+            len = 0;
+        }
+    }
+    if (len > 0) {
+        word[len] = '\0';
+        if (!is_stopword(word) && len >= 3 && count < MAX_TOKENS) {
+            strcpy(output_tokens[count++], word);
+        }
+    }
+
+    fclose(file);
+    return count;
+}
+
+// ============================================================================
+// MEMBER 2: INVERTED INDEX & FILE SAVE/LOAD
+// ============================================================================
+void insert_inverted_index(TermNode **head, const char *term, int doc_id) {
+    TermNode *curr = *head, *prev = NULL;
+    while (curr && strcmp(curr->term, term) != 0) {
+        prev = curr;
+        curr = curr->next;
+    }
+
+    if (!curr) {
+        curr = (TermNode*)malloc(sizeof(TermNode));
+        if (!curr) return;
+        strcpy(curr->term, term);
+        curr->postings = NULL;
+        curr->next = NULL;
+        if (!prev) *head = curr;
+        else prev->next = curr;
+    }
+
+    PostingNode *p = curr->postings, *p_prev = NULL;
+    while (p && p->doc_id != doc_id) {
+        p_prev = p;
+        p = p->next;
+    }
+
+    if (!p) {
+        PostingNode *new_p = (PostingNode*)malloc(sizeof(PostingNode));
+        if (!new_p) return;
+        new_p->doc_id = doc_id;
+        new_p->term_freq = 1;
+        new_p->next = NULL;
+        if (!p_prev) curr->postings = new_p;
+        else p_prev->next = new_p;
+    } else {
+        p->term_freq++;
+    }
+}
+
+TermNode* find_term(TermNode *head, const char *term) {
+    while (head) {
+        if (strcmp(head->term, term) == 0) return head;
+        head = head->next;
+    }
+    return NULL;
+}
+
+void save_index_to_file(TermNode *head, const char *filename) {
+    FILE *file = fopen(filename, "w");
+    if (!file) return;
+
+    while (head) {
+        fprintf(file, "%s", head->term);
+        PostingNode *p = head->postings;
+        while (p) {
+            fprintf(file, " %03d:%d", p->doc_id, p->term_freq);
+            p = p->next;
+        }
+        fprintf(file, "\n");
+        head = head->next;
+    }
+    fclose(file);
+}
+
+TermNode* load_index_from_file(const char *filename) {
+    FILE *file = fopen(filename, "r");
+    if (!file) return NULL;
+
+    TermNode *head = NULL;
+    char line[8192];
+    while (fgets(line, sizeof(line), file)) {
+        char *term = strtok(line, " \r\n");
+        if (!term) continue;
+
+        char *pair = strtok(NULL, " \r\n");
+        while (pair) {
+            int doc_id, freq;
+            if (sscanf(pair, "%d:%d", &doc_id, &freq) == 2) {
+                for (int i = 0; i < freq; i++) insert_inverted_index(&head, term, doc_id);
+            }
+            pair = strtok(NULL, " \r\n");
+        }
+    }
+    fclose(file);
+    return head;
+}
+
+void free_index(TermNode *head) {
+    while (head) {
+        TermNode *temp_t = head;
+        head = head->next;
+        PostingNode *p = temp_t->postings;
+        while (p) {
+            PostingNode *temp_p = p;
+            p = p->next;
+            free(temp_p);
+        }
+        free(temp_t);
+    }
+}
+
+// ============================================================================
+// MEMBER 3: SEARCH, RANKING & BENCHMARKING
+// ============================================================================
+int preprocess_query(const char *raw_query, char tokens[MAX_QUERY_TOKENS][MAX_WORD_LEN]) {
+    char word[MAX_WORD_LEN];
+    int len = 0, count = 0;
+    int query_len = (int)strlen(raw_query);
+
+    for (int i = 0; i <= query_len; i++) {
+        char c = raw_query[i];
+        if (isalnum((unsigned char)c) && len < MAX_WORD_LEN - 1) {
+            word[len++] = (char)tolower((unsigned char)c);
+        } else if (len > 0) {
+            word[len] = '\0';
+            if (len >= 3 && !is_stopword(word) && count < MAX_QUERY_TOKENS) {
+                // Skip duplicate words (e.g., "energy energy")
+                bool exists = false;
+                for (int k = 0; k < count; k++) {
+                    if (strcmp(tokens[k], word) == 0) exists = true;
+                }
+                if (!exists) strcpy(tokens[count++], word);
+            }
+            len = 0;
+        }
+    }
+    return count;
+}
+
+int search_index(TermNode *head, char tokens[MAX_QUERY_TOKENS][MAX_WORD_LEN], int token_count,
+                 int max_doc_id, SearchResult *results) {
+    for (int i = 0; i < max_doc_id; i++) {
+        results[i].doc_id = i + 1;
+        results[i].score = 0.0f;
+    }
+
+    for (int i = 0; i < token_count; i++) {
+        TermNode *node = find_term(head, tokens[i]);
+        if (!node) continue;
+        for (PostingNode *p = node->postings; p != NULL; p = p->next) {
+            if (p->doc_id >= 1 && p->doc_id <= max_doc_id) {
+                results[p->doc_id - 1].score += (float)p->term_freq;
+            }
+        }
+    }
+
+    // Sort highest score first
+    for (int i = 0; i < max_doc_id - 1; i++) {
+        for (int j = 0; j < max_doc_id - 1 - i; j++) {
+            if (results[j].score < results[j + 1].score ||
+               (results[j].score == results[j + 1].score && results[j].doc_id > results[j + 1].doc_id)) {
+                SearchResult temp = results[j];
+                results[j] = results[j + 1];
+                results[j + 1] = temp;
+            }
+        }
+    }
+
+    int matches = 0;
+    for (int i = 0; i < max_doc_id; i++) {
+        if (results[i].score > 0.0f) matches++;
+    }
+    return matches;
+}
+
+int search_linear_scan(const char *folder, char doc_names[][MAX_PATH], int max_doc_id,
+                       char tokens[MAX_QUERY_TOKENS][MAX_WORD_LEN], int token_count) {
+    static char file_tokens[MAX_TOKENS][MAX_WORD_LEN];
+    int matches = 0;
+
+    for (int id = 1; id <= max_doc_id; id++) {
+        if (doc_names[id][0] == '\0') continue;
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s\\%s", folder, doc_names[id]);
+
+        int count = process_document(path, file_tokens);
+        bool found = false;
+        for (int i = 0; i < count && !found; i++) {
+            for (int q = 0; q < token_count; q++) {
+                if (strcmp(file_tokens[i], tokens[q]) == 0) found = true;
+            }
+        }
+        if (found) matches++;
+    }
+    return matches;
+}
+
+// ============================================================================
+// MAIN MENU
+// ============================================================================
+int main(void) {
+    const char *folder = "Document";
+    const char *index_file = "inverted_index.txt";
+    static char doc_names[MAX_DOCS + 1][MAX_PATH];
+    static char tokens[MAX_TOKENS][MAX_WORD_LEN];
+
+    int total_docs = 0, max_doc_id = 0;
+    TermNode *index_head = NULL;
+    double build_time_ms = 0.0;
+
+    // Last search data for report.txt
+    char last_query[256] = "";
+    SearchResult *results = NULL;
+    int last_matches = 0;
+    double index_ms = 0.0, linear_ms = 0.0;
+
+    // 1. Scan Document folder on startup
+    WIN32_FIND_DATA findData;
+    HANDLE hfind = FindFirstFileA("Document\\*", &findData);
+    if (hfind != INVALID_HANDLE_VALUE) {
+        do {
+            if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            int id = extract_doc_id(findData.cFileName);
+            if (id >= 1 && id <= MAX_DOCS) {
+                strcpy(doc_names[id], findData.cFileName);
+                if (id > max_doc_id) max_doc_id = id;
+                total_docs++;
+            }
+        } while (FindNextFileA(hfind, &findData));
+        FindClose(hfind);
+    }
+
+    if (total_docs == 0) {
+        printf("No documents found in 'Document' folder.\n");
+        return 1;
+    }
+    results = (SearchResult*)malloc(sizeof(SearchResult) * max_doc_id);
+
+    int choice;
+    while (1) {
+        printf("\n=== C SEARCH ENGINE MENU ===\n");
+        printf("1. Build / Rebuild Inverted Index\n");
+        printf("2. Load Inverted Index from File\n");
+        printf("3. Show Statistics\n");
+        printf("4. Search Documents (Top 5)\n");
+        printf("5. Run Benchmark (Index vs Linear Scan)\n");
+        printf("6. Save Report to report.txt\n");
+        printf("0. Exit\n");
+        printf("Choice: ");
+
+        if (scanf("%d", &choice) != 1) {
+            while (getchar() != '\n'); // Clear bad input (letters)
+            printf("Invalid choice! Enter a number 0-6.\n");
+            continue;
+        }
+        while (getchar() != '\n'); // Clear leftover Enter key
+
+        if (choice == 0) {
+            break;
+        }
+        else if (choice == 1) {
+            free_index(index_head);
+            index_head = NULL;
+            double t0 = get_time_ms();
+            for (int id = 1; id <= max_doc_id; id++) {
+                if (doc_names[id][0] == '\0') continue;
+                char path[MAX_PATH];
+                snprintf(path, sizeof(path), "%s\\%s", folder, doc_names[id]);
+                int n = process_document(path, tokens);
+                for (int i = 0; i < n; i++) insert_inverted_index(&index_head, tokens[i], id);
+            }
+            build_time_ms = get_time_ms() - t0;
+            save_index_to_file(index_head, index_file);
+            printf("Index built in %.2f ms and saved to %s.\n", build_time_ms, index_file);
+        }
+        else if (choice == 2) {
+            free_index(index_head);
+            double t0 = get_time_ms();
+            index_head = load_index_from_file(index_file);
+            build_time_ms = get_time_ms() - t0;
+            if (index_head) printf("Index loaded in %.2f ms.\n", build_time_ms);
+            else printf("Failed to load %s. Run Option 1 first.\n", index_file);
+        }
+        else if (choice == 3) {
+            if (!index_head) { printf("Build or load index first!\n"); continue; }
+            int unique_terms = 0;
+            long total_postings = 0, total_words = 0;
+            for (TermNode *t = index_head; t != NULL; t = t->next) {
+                unique_terms++;
+                for (PostingNode *p = t->postings; p != NULL; p = p->next) {
+                    total_postings++;
+                    total_words += p->term_freq;
+                }
+            }
+            printf("\n--- Statistics ---\n");
+            printf("Total Documents : %d\n", total_docs);
+            printf("Total Words     : %ld\n", total_words);
+            printf("Unique Terms    : %d\n", unique_terms);
+            printf("Total Postings  : %ld\n", total_postings);
+            printf("Build/Load Time : %.2f ms\n", build_time_ms);
+        }
+        else if (choice == 4 || choice == 5) {
+            if (!index_head) { printf("Build or load index first!\n"); continue; }
+            printf("Enter search query: ");
+            fgets(last_query, sizeof(last_query), stdin);
+            last_query[strcspn(last_query, "\r\n")] = '\0';
+
+            char q_tokens[MAX_QUERY_TOKENS][MAX_WORD_LEN];
+            int q_count = preprocess_query(last_query, q_tokens);
+            if (q_count == 0) { printf("Empty or invalid query.\n"); continue; }
+
+            double t1 = get_time_ms();
+            last_matches = search_index(index_head, q_tokens, q_count, max_doc_id, results);
+            index_ms = get_time_ms() - t1;
+            linear_ms = 0.0;
+
+            printf("\nTop 5 Results for \"%s\" (%d matches in %.4f ms):\n", last_query, last_matches, index_ms);
+            for (int i = 0; i < 5 && i < max_doc_id && results[i].score > 0; i++) {
+                printf("  Rank %d: Doc %03d (%s) - Score: %.1f\n",
+                       i + 1, results[i].doc_id, doc_names[results[i].doc_id], results[i].score);
+            }
+
+            if (choice == 5) {
+                double t2 = get_time_ms();
+                int lin_matches = search_linear_scan(folder, doc_names, max_doc_id, q_tokens, q_count);
+                linear_ms = get_time_ms() - t2;
+                printf("\n--- Benchmark ---\n");
+                printf("Linear Scan    : %.4f ms (%d matches)\n", linear_ms, lin_matches);
+                printf("Inverted Index : %.4f ms (%d matches)\n", index_ms, last_matches);
+                if (index_ms > 0) printf("Speedup        : %.1fx faster\n", linear_ms / index_ms);
+            }
+        }
+        else if (choice == 6) {
+            if (!index_head) { printf("Build or load index first!\n"); continue; }
+            int unique_terms = 0;
+            long total_postings = 0, total_words = 0;
+            for (TermNode *t = index_head; t != NULL; t = t->next) {
+                unique_terms++;
+                for (PostingNode *p = t->postings; p != NULL; p = p->next) {
+                    total_postings++;
+                    total_words += p->term_freq;
+                }
+            }
+
+            FILE *f = fopen("report.txt", "w");
+            if (!f) { printf("Error creating report.txt\n"); continue; }
+
+            fprintf(f, "=== SEARCH ENGINE REPORT ===\n");
+            fprintf(f, "Total Documents : %d\nTotal Words     : %ld\nUnique Terms    : %d\nTotal Postings  : %ld\nBuild Time      : %.2f ms\n\n",
+                    total_docs, total_words, unique_terms, total_postings, build_time_ms);
+            fprintf(f, "Scoring Formula : Score = Sum of term_frequency for each unique query term.\n\n");
+
+            if (last_query[0] != '\0') {
+                fprintf(f, "Last Query      : \"%s\" (%d matches)\n", last_query, last_matches);
+                fprintf(f, "Index Latency   : %.4f ms\n", index_ms);
+                if (linear_ms > 0) fprintf(f, "Linear Latency  : %.4f ms (%.1fx speedup)\n", linear_ms, linear_ms / index_ms);
+                for (int i = 0; i < 5 && i < max_doc_id && results[i].score > 0; i++) {
+                    fprintf(f, "Rank %d | Doc %03d (%s) | Score: %.1f\n",
+                            i + 1, results[i].doc_id, doc_names[results[i].doc_id], results[i].score);
+                }
+            }
+            fclose(f);
+            printf("Saved to report.txt!\n");
+        }
+        else {
+            printf("Invalid choice! Enter a number 0-6.\n");
+        }
+    }
+
+    free(results);
+    free_index(index_head);
+    return 0;
+}
